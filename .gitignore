@@ -1,0 +1,15 @@
+# Public source tree. Use a sibling directory for real projects and outputs.
+*
+!/.gitignore
+!/README.md
+!/AGENTS.md
+!/LICENSE
+!/pyproject.toml
+!/uv.lock
+!/src/
+!/src/eplan_direct/
+!/src/eplan_direct/*.py
+!/tests/
+!/tests/*.py
+!/docs/
+!/docs/*.md
