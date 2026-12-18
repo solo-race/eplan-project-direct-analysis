@@ -37,10 +37,12 @@ Ubuntu 上用系统的 `/usr/bin/python3` 调用 Cairo，和 uv 环境分开。�
 uv run --locked eplan-direct render ../private/demo.zw1 ../private/all.pdf
 uv run --locked eplan-direct render ../private/demo.zw1 ../private/detail.pdf --group LAB --page 07
 uv run --locked eplan-direct render ../private/demo.zw1 ../private/marked.pdf --page-id 91 --strike 42
+uv run --locked eplan-direct render ../private/demo.zw1 ../private/checked.pdf --check-text > ../private/text-check.json
 ```
 
 - 默认绘制全部页。`--page-id` 可重复，与组名、页号条件取交集。按工程的图框或可识别图元范围绘制；`--frame WIDTH HEIGHT` 改用指定的毫米矩形，不加载图框。框外内容会裁掉。
 - `--strike` 接受 **Function ID**，可重复，仅在这份 PDF 上加红斜杠。要将斜杠作为图形写入工程副本，请使用下方的 `edit`。
+- `--check-text` 在每页的 JSON 报告中增加 `text_overlaps`，列出图框内文字行的重叠范围（图纸坐标，毫米）和两侧的文字、图层、绘制命令号及行号（编号从 1 开始）。它使用实际渲染的字体尺寸和旋转角度，检查文字边界框而非逐个字形，也不检查文字与连线的遮挡。检查只报告、不自动移动文字；发现重叠不改变退出码，脚本可检查各页数组是否为空。
 - 渲染器从工程读取标注、图形、内嵌 PNG、图框和符号库，按引脚及绘图接点追踪连线。查看 JSON 中的 `unrouted_connection_ids`、`project_connections_without_page`、`skipped_records_by_kind`、`skipped_symbol_primitives`、`without_symbol_geometry` 和 `missing_glyphs` 了解未还原的内容。部分路径没有足够的顶点，计入 `short_symbol_paths`。
 - 未解析的内容可能缺失，字体、动态字段、标注位置和走线可能与 EPLAN 不同。颜色不代表导线规格。预览为页脚留白并缩放，不能作为等比例施工图或接线正确性的证明。
 

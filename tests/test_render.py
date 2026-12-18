@@ -5,6 +5,7 @@ import shutil
 import struct
 import subprocess
 import zlib
+from dataclasses import asdict
 from pathlib import Path
 
 import py7zr
@@ -30,7 +31,15 @@ from eplan_direct.graphics import (
 )
 from eplan_direct.model import Connection, Endpoint, Function, Page, Property
 from eplan_direct.reader import read_project
-from eplan_direct.render import _captions, _Placement, _routes, _sheet_commands, _sheets, render_pdf
+from eplan_direct.render import (
+    _captions,
+    _Placement,
+    _routes,
+    _sheet_commands,
+    _sheets,
+    _write_pdf,
+    render_pdf,
+)
 from eplan_direct.source import ProjectError, read_images, read_tables
 
 
@@ -265,6 +274,25 @@ def test_independent_description_position(database):
     assert labels[0]["point"] == (19, 27.5)
 
 
+@pytest.mark.parametrize(
+    ("tag", "angle", "align", "expected"),
+    [
+        ("K1", 0, 3, (7, 6.65)),
+        ("K1\nA", math.pi / 2, 5, (12.13, 11)),
+        ("K1\nA", 0, 12, (7, 5.09)),
+    ],
+)
+def test_inferred_description_follows_visible_tag(tag, angle, align, expected):
+    fn = Function(82, 91, 17, 1, tag, 20, 10, (), (Property(20027, 0, "Relay"),))
+    body = b"\x65\xea\x35\0" + xy(0xEC55, 7, 11)
+    body += struct.pack("<HHHdHdHB", 0xED63, 20010, 0xEE21, 3, 0xEE22, angle, 0xEE26, align)
+    item = _Placement(17, 82, (20, 10), None, body, tag, fn)
+    designation, detail = _captions(item, None)
+    assert designation == Label((7, 11), tag, 3, angle, align)
+    assert detail.point == pytest.approx(expected)
+    assert (detail.text, detail.angle, detail.align) == ("Relay", angle, 1 + (align - 1) % 3)
+
+
 def test_render_new_vector_pdf(database, tmp_path):
     output = tmp_path / "preview.pdf"
     original = read_tables(database)
@@ -302,6 +330,43 @@ def test_render_new_vector_pdf(database, tmp_path):
     (database / "Instance.eod").write_bytes(slot("Instance", 83, 30, fixed, label))
     report = render_pdf(database, tmp_path / "long.pdf", group="AUX")
     assert report["pages"][0]["bounds_mm"][1][1] > 90
+
+
+def test_pdf_checks_visible_text_ink(database, tmp_path):
+    python = Path("/usr/bin/python3")
+    if (
+        not python.exists()
+        or subprocess.run(
+            [python, "-I", "-B", "-c", "import cairo"], capture_output=True
+        ).returncode
+    ):
+        pytest.skip("System Cairo is not available")
+    angle = math.pi / 2
+    labels = [
+        Label((20, 30), "TAG", 3, align=3),
+        Label((20, 28.2), "DETAIL", 3, align=3),
+        Label((40, 10), "ROT\nVERT", 2.5, angle, 10),
+        Label((43.8, 10), "VERT", 2.5, angle, 10),
+        Label((40, 10), "  \n\t", 2.5, angle, 10),
+        Label((20, 37), "CLEAR", 3, align=3),
+        Label((0, 50), "OUT", 3, math.pi, 10),
+        Label((0, 50), "OUT", 3, math.pi, 10),
+    ]
+    sheets, _, _ = _sheets(read_tables(database), "LAB", None, None)
+    report, _ = _sheet_commands(sheets[0], {}, (80, 60), set())
+    commands = [("label", asdict(label)) for label in labels]
+    _write_pdf(tmp_path / "ink.pdf", [(report, commands)], {}, fit=False, check_text=True)
+    collisions = {
+        frozenset((label["command"], label["line"], label["text"]) for label in pair["labels"])
+        for pair in report["text_overlaps"]
+    }
+    assert collisions == {
+        frozenset({(1, 1, "TAG"), (2, 1, "DETAIL")}),
+        frozenset({(3, 2, "VERT"), (4, 1, "VERT")}),
+    }
+    for pair in report["text_overlaps"]:
+        (x0, y0), (x1, y1) = pair["overlap_mm"]
+        assert 0 < x0 < x1 < 80 and 0 < y0 < y1 < 60
 
 
 @pytest.mark.parametrize(

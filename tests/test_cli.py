@@ -31,13 +31,19 @@ def test_revision_edit_and_read_back(database, tmp_path, capsys):
 
 def test_cli_render_selection_and_overlays(database, tmp_path, capsys, monkeypatch):
     # The Cairo backend is covered separately by the PDF integration test.
-    monkeypatch.setattr("eplan_direct.render._write_pdf", lambda *a, **kw: None)
+    def write(_destination, pages, _images, *, fit, check_text):
+        assert not fit and check_text
+        for report, _ in pages:
+            report["text_overlaps"] = []
+
+    monkeypatch.setattr("eplan_direct.render._write_pdf", write)
     cmd = ["render", str(database), str(tmp_path / "preview.pdf"), "--page", "07"]
     options = ["--page-id", "91", "--page-id", "92", "--strike", "42", "--strike", "74"]
-    assert main(cmd + options + ["--frame", "150", "100"]) == 0
+    assert main(cmd + options + ["--frame", "150", "100", "--check-text"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["frame_source"] == "explicit"
     assert [(p["page_id"], p["strike"]) for p in result["pages"]] == [(92, [74]), (91, [42])]
+    assert all(p["text_overlaps"] == [] for p in result["pages"])
     assert main(cmd + options + ["--group", "LAB"]) == 2
     captured = capsys.readouterr()
     assert not captured.out and "unselected page" in captured.err

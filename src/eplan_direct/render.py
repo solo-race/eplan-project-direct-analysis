@@ -314,8 +314,8 @@ def _captions(item: _Placement, symbol: Symbol | None, language: str = "") -> It
         anchor = Label(point, item.tag, 2.5, align=6)
     address = fn.value(20400) if fn else None
     if address and symbol and len(symbol.pins) == 1:
-        yield Label(anchor.point, display(address, language), 1.65, anchor.angle, anchor.align)
-    elif item.tag:
+        anchor = replace(anchor, text=display(address, language), height=1.65)
+    if anchor.text:
         yield anchor
     if fn is None:
         return
@@ -338,11 +338,21 @@ def _captions(item: _Placement, symbol: Symbol | None, language: str = "") -> It
         if detail_anchor is not None:
             yield replace(detail_anchor, text="\n".join(details))
             return
-        x, y = anchor.point
+        # Inferred details start below the last baseline in the tag's own
+        # reading direction. Match the line spacing and alignment in _pdf.py.
+        lines = anchor.text.replace("\x7f", "").splitlines()
+        point = anchor.point
+        if lines:
+            row = (anchor.align - 1) // 3
+            tail = (len(lines) - 1) * anchor.height * 1.52
+            baseline = tail if row == 3 else (anchor.height + tail) * (1 - row / 2)
+            drop = baseline + 0.45 * anchor.height  # Descenders and a small gap.
+            point = add(point, (drop * math.sin(anchor.angle), -drop * math.cos(anchor.angle)))
         yield Label(
-            (x, y - (2 if item.tag else 0)),
+            point,
             "\n".join(details),
             1.9,
+            angle=anchor.angle,
             align=1 + (anchor.align - 1) % 3,
         )
 
@@ -451,7 +461,9 @@ def _sheet_commands(sheet: _Sheet, library: dict[Key, Symbol], frame, strike: se
     return report, commands
 
 
-def _write_pdf(destination: Path, pages: list, images: dict[str, bytes], *, fit: bool) -> None:
+def _write_pdf(
+    destination: Path, pages: list, images: dict[str, bytes], *, fit: bool, check_text: bool = False
+) -> None:
     """Run distro pycairo outside the venv, then publish without replacing a file."""
     backend = Path(__file__).with_name("_pdf.py")
     refs = {item["image"] for _, commands in pages for layer, item in commands if layer == "image"}
@@ -461,7 +473,7 @@ def _write_pdf(destination: Path, pages: list, images: dict[str, bytes], *, fit:
         try:
             result = subprocess.run(
                 ["/usr/bin/python3", "-I", "-B", str(backend), str(staged)],
-                input=json.dumps([fit, pages, assets], allow_nan=False).encode(),
+                input=json.dumps([fit, check_text, pages, assets], allow_nan=False).encode(),
                 capture_output=True,
                 check=True,
             )
@@ -476,9 +488,13 @@ def _write_pdf(destination: Path, pages: list, images: dict[str, bytes], *, fit:
             raise ProjectError(
                 f"PDF renderer failed: {error[-1] if error else exc.returncode}"
             ) from exc
-        for (report, _), (box, missing) in zip(pages, json.loads(result.stdout), strict=True):
+        for (report, _), (box, missing, overlaps) in zip(
+            pages, json.loads(result.stdout), strict=True
+        ):
             report["bounds_mm"] = box
             report["missing_glyphs"] = missing
+            if check_text:
+                report["text_overlaps"] = overlaps
         staged.chmod(0o600)
         os.link(staged, destination)
 
@@ -492,12 +508,14 @@ def render_pdf(
     page_ids: Collection[int] | None = None,
     strike: Collection[int] = (),
     frame: Point | None = None,
+    check_text: bool = False,
 ) -> dict:
     """Render a new, approximate vector PDF from an existing project.
 
     Filters intersect. Frame dimensions (mm) override the unique plot frame,
     otherwise the renderer fits the known graphic extents. Strike IDs refer to
     Function records on the selected pages; the overlays do not edit the project.
+    With check_text, each page report includes pairs of overlapping text lines.
     """
     destination = Path(destination)
     if destination.suffix.lower() != ".pdf":
@@ -527,7 +545,9 @@ def render_pdf(
     pages = [_sheet_commands(s, library, frame or template, ids) for s in sheets]
     if missing := ids - {key for report, _ in pages for key in report["strike"]}:
         raise ProjectError(f"Missing or unplaced Function on selected pages: {min(missing)}")
-    _write_pdf(destination, pages, images, fit=frame is None and template is None)
+    _write_pdf(
+        destination, pages, images, fit=frame is None and template is None, check_text=check_text
+    )
     return {
         "output": str(destination),
         "approximate": True,

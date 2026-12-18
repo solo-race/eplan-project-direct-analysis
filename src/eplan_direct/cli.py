@@ -43,6 +43,9 @@ def _parser() -> argparse.ArgumentParser:
         if name == "render":
             cmd.add_argument("destination", type=Path, help="New .pdf file")
             cmd.add_argument(
+                "--check-text", action="store_true", help="Report overlapping text in the JSON"
+            )
+            cmd.add_argument(
                 "--page-id", type=int, action="append", help="Select a Page ID (repeatable)"
             )
             cmd.add_argument(
@@ -164,6 +167,7 @@ def main(argv: list[str] | None = None) -> int:
                 page_ids=args.page_id,
                 strike=args.strike,
                 frame=tuple(args.frame) if args.frame else None,
+                check_text=args.check_text,
             )
         else:
             result = _query(read_project(args.source), args)

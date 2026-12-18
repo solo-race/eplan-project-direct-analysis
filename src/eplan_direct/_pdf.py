@@ -59,7 +59,7 @@ class PagePainter:
                 return name
         return None
 
-    def label(self, point, text, height, angle=0, align=7, limit=None):
+    def label(self, point, text, height, angle=0, align=7, limit=None, *, measure=False):
         if height <= 0 or not 1 <= align <= 12:
             raise ValueError("Unsupported text size or alignment")
         ctx = self.ctx
@@ -74,7 +74,8 @@ class PagePainter:
         advance = height * 1.52
         # 10–12 use the first line's baseline, not the bottom of a paragraph.
         y = 0 if row == 3 else height - row * (height + (len(lines) - 1) * advance) / 2
-        for line in lines:
+        ink = []
+        for line_number, line in enumerate(lines, 1):
             runs = []
             width = 0
             for font, chars in groupby(line, self.font_for):
@@ -83,22 +84,34 @@ class PagePainter:
                     self.missing += len(segment)
                     font = FONTS[0]
                 ctx.select_font_face(font)
-                width += ctx.text_extents(segment).x_advance
-                runs.append((font, segment))
+                extents = ctx.text_extents(segment)
+                runs.append((font, segment, width, extents))
+                width += extents.x_advance
             ctx.save()
-            if limit and width > limit:
-                ctx.scale(limit / width, 1)
-            ctx.move_to(-col * width / 2, y)
-            for font, segment in runs:
+            scale = limit / width if limit and width > limit else 1
+            if scale != 1:
+                ctx.scale(scale, 1)
+            x = -col * width / 2
+            ctx.move_to(x, y)
+            for font, segment, _, _ in runs:
                 ctx.select_font_face(font)
                 ctx.show_text(segment)
+            if measure:
+                boxes = [
+                    (x + offset + e.x_bearing, y + e.y_bearing, e.width, e.height)
+                    for _, _, offset, e in runs
+                    if e.width > 0 and e.height > 0
+                ]
+                if boxes:
+                    ink.append((line_number, line, ink_bounds(point, angle, scale, boxes)))
             ctx.restore()
             y += advance
         ctx.restore()
+        return ink
 
-    def drawing(self, commands):
+    def drawing(self, commands, text_lines=None):
         ctx = self.ctx
-        for layer, item in commands:
+        for index, (layer, item) in enumerate(commands, 1):
             if layer == "image":
                 image = self.images[item["image"]]
                 (x0, y0), (x1, y1) = item["points"]
@@ -113,7 +126,12 @@ class PagePainter:
             ctx.set_source_rgb(*color)
             ctx.set_line_width(pen)
             if "text" in item:
-                self.label(**item)
+                ink = self.label(**item, measure=text_lines is not None)
+                if text_lines is not None:
+                    text_lines.extend(
+                        (box, {"command": index, "layer": layer, "line": number, "text": line})
+                        for number, line, box in ink
+                    )
             elif "points" in item:
                 start, *points = item["points"]
                 ctx.save()
@@ -144,7 +162,7 @@ class PagePainter:
                 ctx.restore()
                 ctx.stroke()
 
-    def paint(self, report, commands, width, height):
+    def paint(self, report, commands, width, height, *, check_text=False):
         ctx = self.ctx
         ctx.translate(0, height)
         ctx.scale(1, -1)
@@ -162,7 +180,8 @@ class PagePainter:
         ctx.clip()
         (x, y), _ = report["bounds_mm"]
         ctx.translate(-x, -y)
-        self.drawing(commands)
+        text_lines = [] if check_text else None
+        self.drawing(commands, text_lines)
         ctx.restore()
 
         ctx.set_source_rgb(0.08, 0.18, 0.29)
@@ -190,6 +209,51 @@ class PagePainter:
             (width - margin * 2, footer / 2), status, footer * 0.26, align=6, limit=width * 0.45
         )
         ctx.show_page()
+        if text_lines is not None:
+            return text_overlaps(text_lines, report["bounds_mm"])
+
+
+def ink_bounds(point, angle, scale, boxes):
+    """Bounds in drawing coordinates (mm, Y up) after the label transform."""
+    px, py = point
+    c, s = math.cos(angle), math.sin(angle)
+    xs, ys = zip(
+        *(
+            (px + u * scale * c + v * s, py + u * scale * s - v * c)
+            for x, y, w, h in boxes
+            for u in (x, x + w)
+            for v in (y, y + h)
+        ),
+        strict=True,
+    )
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def text_overlaps(lines, frame):
+    """Sweep visible ink AABBs and ignore edge contacts or rounding slivers."""
+    (left, bottom), (right, top) = frame
+    tolerance = 0.15  # drawing mm, before PDF page scaling
+    active = []
+    collisions = []
+    for (x0, y0, x1, y1), label in sorted(lines, key=lambda entry: entry[0]):
+        x0, y0, x1, y1 = max(left, x0), max(bottom, y0), min(right, x1), min(top, y1)
+        if x1 - x0 <= tolerance or y1 - y0 <= tolerance:
+            continue
+        active = [(box, other) for box, other in active if box[2] > x0 + tolerance]
+        for (a0, b0, a1, b1), other in active:
+            ix0, iy0, ix1, iy1 = max(x0, a0), max(y0, b0), min(x1, a1), min(y1, b1)
+            if ix1 - ix0 > tolerance and iy1 - iy0 > tolerance:
+                collisions.append(
+                    {
+                        "labels": [other, label],
+                        "overlap_mm": [
+                            [round(ix0, 3), round(iy0, 3)],
+                            [round(ix1, 3), round(iy1, 3)],
+                        ],
+                    }
+                )
+        active.append(((x0, y0, x1, y1), label))
+    return collisions
 
 
 def fit_labels(box, commands):
@@ -212,7 +276,7 @@ def main():
     pdf.set_metadata(cairo.PDF_METADATA_CREATOR, "eplan-direct · approximate preview")
     folders = {}
     results = []
-    fit, pages, assets = json.load(sys.stdin)
+    fit, check_text, pages, assets = json.load(sys.stdin)
     images = {ref: png_surface(data) for ref, data in assets.items()}
     for index, (report, commands) in enumerate(pages, 1):
         if fit:
@@ -230,8 +294,8 @@ def main():
         title = " ".join(report["title"].splitlines())
         pdf.add_outline(folders[group], f"{report['page']}   {title}", f"page={index}", 0)
         painter = PagePainter(pdf, images)
-        painter.paint(report, commands, width, height)
-        results.append((report["bounds_mm"], painter.missing))
+        overlaps = painter.paint(report, commands, width, height, check_text=check_text)
+        results.append((report["bounds_mm"], painter.missing, overlaps))
     pdf.finish()
     print(json.dumps(results))
 
