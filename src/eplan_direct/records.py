@@ -1,5 +1,6 @@
 """Fixed slots and compressed payloads for the observed EPLAN 2.9 table family."""
 
+import re
 import struct
 import zlib
 from collections.abc import Iterator
@@ -25,6 +26,16 @@ class Record:
 
 def be(data: bytes, offset: int, width: int = 2) -> int:
     return int.from_bytes(data[offset : offset + width], "big")
+
+
+def page_owners(page: int) -> bytes:
+    """The two page references as repeated in an owned object's logical body."""
+    return struct.pack("<HHIHHI", 0xEBF1, 4, page, 0xEBF2, 4, page)
+
+
+def function_head(body: bytes) -> bytes:
+    """Root placement precedes property lists, designations and nested objects."""
+    return re.split(rb"\x6b\xea|\xf0\xea|\xf6\xea|\x65\xea", body, maxsplit=1)[0]
 
 
 def _overflow(data: bytes) -> dict[int, dict[int, bytes]]:
@@ -104,3 +115,76 @@ def records(tables: dict[str, bytes], table: str) -> Iterator[Record]:
             raise ProjectError(f"Record header mismatch in {table} {key}")
         # The ID itself can contain a field marker in either byte order.
         yield Record(table, key, kind, slot, row[:offset], body[8:], compressed)
+
+
+def _repack(
+    row: Record, body: bytes, payload: bytes, blob: bytearray, positions: dict[int, int]
+) -> bytes:
+    """Replace only existing payloads; changing allocation would require updating indexes."""
+    location = f"{row.table} {row.id}"
+    if not row.compressed:
+        # The reader exposes the entire slot, including its trailing zero fill.
+        if positions or any(body[len(row.body) :]):
+            raise ProjectError(f"{location}: cannot fit body in original slot")
+        return payload[:10] + body[: len(row.body)].ljust(len(row.body), b"\0")
+
+    capacity, packed = struct.unpack_from("<II", payload, 2)
+    if len(body) + 8 > capacity:
+        raise ProjectError(f"{location}: exceeds uncompressed capacity")
+    inline = len(payload) - 10
+    if any(payload[10 + packed :]):
+        raise ProjectError(f"{location}: unsupported nonzero compressed padding")
+    stream = zlib.compress(b"\x61\xea" + struct.pack("<HI", row.kind, row.id) + body, level=9)
+    # Never acquire or orphan a Blob row. The packed byte count, not the
+    # continuation's zero fill, tells the decoder where the stream ends.
+    original = (max(0, packed - inline) + 243) // 244
+    required = (max(0, len(stream) - inline) + 243) // 244
+    if original != required or sorted(positions) != list(range(original)):
+        raise ProjectError(f"{location}: would change overflow allocation")
+    for seq, pos in positions.items():
+        start = inline + 244 * seq
+        old_length = min(244, packed - start)
+        if be(blob, pos - 3) not in (0, original):
+            raise ProjectError(f"{location}: inconsistent overflow count")
+        if any(blob[pos + old_length : pos + 244]):
+            raise ProjectError(f"{location}: unsupported nonzero overflow padding")
+        blob[pos : pos + 244] = stream[start : start + 244].ljust(244, b"\0")
+    return payload[:6] + struct.pack("<I", len(stream)) + stream[:inline].ljust(inline, b"\0")
+
+
+def replace_bodies(
+    tables: dict[str, bytes], table: str, bodies: dict[int, bytes]
+) -> dict[str, bytes]:
+    """Return changed .eod files for validated field edits, keyed by the original filenames.
+
+    Bodies follow Record.body (no object header). Identity, slot, prefix, trailer,
+    original compression scheme and all index files are preserved.
+    """
+    filename = table + ".eod"
+    rows = {r.id: r for r in records(tables, table) if r.id in bodies}
+    if rows.keys() != bodies.keys():
+        raise ProjectError(f"Missing {table} record: {min(bodies.keys() - rows.keys())}")
+    size = be(tables[table + ".eox"], 13) + 5
+    data = bytearray(tables[filename])
+    positions: dict[int, dict[int, int]] = {}
+    blob = bytearray()
+    if table == "Instance" and "Blob.eod" in tables:
+        blob = bytearray(tables["Blob.eod"])
+        for pos in range(0, len(blob), 256):
+            namespace, key, seq = struct.unpack_from(">HIH", blob, pos)
+            if namespace == 7 and key in rows and blob[pos + 255] == 10:
+                positions.setdefault(key, {})[seq] = pos + 11
+    for key, row in rows.items():
+        if bodies[key] == row.body:
+            continue
+        start = row.slot * size + BODY[table]
+        end = (row.slot + 1) * size - 5
+        data[start:end] = _repack(
+            row, bodies[key], bytes(data[start:end]), blob, positions.get(key, {})
+        )
+    changes = {}
+    if data != tables[filename]:
+        changes[filename] = bytes(data)
+    if blob and blob != tables["Blob.eod"]:
+        changes["Blob.eod"] = bytes(blob)
+    return changes

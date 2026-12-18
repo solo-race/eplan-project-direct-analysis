@@ -1,6 +1,7 @@
-"""Read only the named root tables. Archive members never become output paths."""
+"""Read selected tables in memory. Archive members never become output paths."""
 
-from collections.abc import Iterator
+import re
+from collections.abc import Collection, Iterator
 from lzma import LZMAError
 from pathlib import Path
 from struct import error as StructError
@@ -20,7 +21,9 @@ class ProjectError(ValueError):
     """The supplied project is incomplete, corrupt or outside the supported layout."""
 
 
-def _folders(archive: py7zr.SevenZipFile) -> Iterator[tuple[str, bytes]]:
+def _folders(
+    archive: py7zr.SevenZipFile, wanted: Collection[str] = WANTED
+) -> Iterator[tuple[str, bytes]]:
     """Walk physical folders, not py7zr's inferred file-to-folder offsets.
 
     Some backups reserve packed folders for empty streams. Those folders consume
@@ -47,7 +50,7 @@ def _folders(archive: py7zr.SevenZipFile) -> Iterator[tuple[str, bytes]]:
         offset += packed
         first = pos
         pos += count
-        if not any(name in WANTED for name in names[first:pos]):
+        if not any(name in wanted for name in names[first:pos]):
             continue
 
         size = folder.unpacksizes[-1]
@@ -75,7 +78,7 @@ def _folders(archive: py7zr.SevenZipFile) -> Iterator[tuple[str, bytes]]:
         for index, length in enumerate(lengths, start=first):
             end = cursor + length
             name = names[index]
-            if name in WANTED:
+            if name in wanted:
                 content = bytes(data[cursor:end])
                 if subs and subs.digestsdefined and subs.digestsdefined[index]:
                     if crc32(content) != subs.digests[index]:
@@ -86,13 +89,18 @@ def _folders(archive: py7zr.SevenZipFile) -> Iterator[tuple[str, bytes]]:
             cursor = end
 
 
-def _backup(path: Path) -> dict[str, bytes]:
+def _backup(path: Path, wanted: set[str], library_files: Collection[str]) -> dict[str, bytes]:
     tables = {}
     try:
         with py7zr.SevenZipFile(path, "r") as archive:
             if archive.needs_password():
                 raise ProjectError("Encrypted backups are unsupported")
-            for name, data in _folders(archive):
+            if library_files and archive.header.files_info:
+                for member in archive.header.files_info.files:
+                    folder, _, leaf = member["filename"].partition("/")
+                    if folder.lower().endswith(".sdb") and leaf in library_files:
+                        wanted.add(member["filename"])
+            for name, data in _folders(archive, wanted):
                 if name in tables:
                     raise ProjectError(f"Duplicate table {name}")
                 tables[name] = data
@@ -114,24 +122,56 @@ def _sidecar(path: Path) -> Path:
     return folder
 
 
-def read_tables(source: str | Path) -> dict[str, bytes]:
+def _read(source: str | Path, wanted: set[str], library_files: Collection[str]) -> dict[str, bytes]:
     path = Path(source)
     if path.is_file() and path.suffix.lower() == ".elk":
         path = _sidecar(path)
     if path.is_dir():
         tables = {}
-        for name in WANTED:
+        if library_files:
+            for library in path.iterdir():
+                if library.suffix.lower() != ".sdb":
+                    continue
+                if library.is_symlink():
+                    raise ProjectError("Refusing a linked symbol library")
+                if library.is_dir():
+                    wanted.update(f"{library.name}/{name}" for name in library_files)
+        for name in wanted:
             file = path / name
-            if file.is_symlink():
-                raise ProjectError(f"Refusing a linked table: {name}")
+            if (file.parent != path and file.parent.is_symlink()) or file.is_symlink():
+                raise ProjectError(f"Refusing a linked table or resource: {name}")
             if file.is_file():
                 if file.stat().st_size > MAX_STREAM:
                     raise ProjectError(f"Oversize table: {name}")
                 tables[name] = file.read_bytes()
     elif path.suffix.lower() == ".zw1":
-        tables = _backup(path)
+        tables = _backup(path, wanted, library_files)
     else:
         raise ProjectError("Expected a .zw1, .elk with sibling database or table directory")
+    return tables
+
+
+def read_images(source: str | Path, references: set[str]) -> dict[str, bytes]:
+    """Resolve only project-internal PNG references, never external paths."""
+    members = {}
+    for ref in references:
+        match = re.fullmatch(r"\$\(IMG\)\\([^/\\:\0]+[.](?i:png))", ref)
+        if match:
+            members["Images/" + match[1]] = ref
+    if not members:
+        return {}
+    return {members[name]: data for name, data in _read(source, set(members), ()).items()}
+
+
+def read_tables(
+    source: str | Path, *, extra: Collection[str] = (), library_files: Collection[str] = ()
+) -> dict[str, bytes]:
+    """Also select root or Settings.xdb tables and basenames in top-level .sdb libraries."""
+    selected = [n.removeprefix("Settings.xdb/") for n in extra]
+    for name in (*selected, *library_files):
+        if not name.endswith((".eod", ".eox")) or any(c in name for c in "/\\:\0"):
+            raise ProjectError("Expected an .eod or .eox table basename")
+    tables = _read(source, WANTED.union(extra), library_files)
     missing = REQUIRED - tables.keys()
     if missing:
         raise ProjectError("Missing root tables: " + ", ".join(sorted(missing)))

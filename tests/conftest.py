@@ -59,8 +59,9 @@ def database(tmp_path):
     root = tmp_path / "lab.edb"
     root.mkdir()
     text = bytearray(58)
-    struct.pack_into(">I", text, 26, 91)
-    data = b"\x55\xec" + struct.pack("<dd", 12.5, 22) + b"\x5f\xec" + CAPTION.encode() + b"\0"
+    text[24:36] = struct.pack(">HI", 4, 91) * 2
+    data = struct.pack("<HHIHHI", 0xEBF1, 4, 91, 0xEBF2, 4, 91)
+    data += b"\x55\xec" + struct.pack("<dd", 12.5, 22) + b"\x5f\xec" + CAPTION.encode() + b"\0"
     overflow = []
     removed = bytearray(symbol(999, 91, 11))
     removed[-5] = 0

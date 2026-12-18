@@ -1,4 +1,4 @@
-"""JSON CLI for local inspection and agent workflows."""
+"""Inspect, preview and edit existing EPLAN projects offline."""
 
 import argparse
 import json
@@ -9,9 +9,12 @@ from dataclasses import asdict
 from pathlib import Path
 
 from .analysis import audit, in_frame
+from .edit import apply_edits, load_plan
 from .model import Project
 from .reader import read_project
+from .render import render_pdf
 from .source import ProjectError
+from .staging import source_revision
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -24,23 +27,46 @@ def _parser() -> argparse.ArgumentParser:
         "texts": "Show raw graphical text instances",
         "connections": "Show both ends of connection records",
         "audit": "Report review candidates for whole page groups",
+        "render": "Render a new approximate vector PDF from the project",
+        "revision": "Print an empty edit plan bound to the current source",
+        "edit": "Apply a checked JSON plan to a new project copy",
     }
     for name, description in descriptions.items():
         cmd = commands.add_parser(name, help=description, description=description)
         cmd.add_argument("source", type=Path, help=".zw1, .elk or table directory")
-        if name != "summary":
-            cmd.add_argument("--group", help="Exact page group")
-        if name not in ("summary", "audit"):
+        if name in ("summary", "revision"):
+            continue
+        if name == "edit":
+            cmd.add_argument("destination", type=Path, help="New .zw1 or database directory")
+            cmd.add_argument("--plan", type=Path, required=True, help="UTF-8 JSON edit plan")
+            continue
+        if name == "render":
+            cmd.add_argument("destination", type=Path, help="New .pdf file")
+            cmd.add_argument(
+                "--page-id", type=int, action="append", help="Select a Page ID (repeatable)"
+            )
+            cmd.add_argument(
+                "--strike",
+                type=int,
+                action="append",
+                default=[],
+                metavar="FUNCTION_ID",
+                help="Overlay a slash in the PDF only (repeatable)",
+            )
+        cmd.add_argument("--group", help="Exact page group")
+        if name != "audit":
             cmd.add_argument("--page", help="Local page number, kept as a string")
         if name in ("functions", "connections"):
             cmd.add_argument("--tag", help="Exact function designation")
-        if name in ("functions", "texts", "audit"):
+        if name in ("functions", "texts", "audit", "render"):
             cmd.add_argument(
                 "--frame",
                 nargs=2,
                 type=float,
                 metavar=("WIDTH", "HEIGHT"),
-                help="Keep placements inside [0, width] x [0, height] in mm",
+                help="Override the plot frame with a rectangle in mm"
+                if name == "render"
+                else "Keep placements inside [0, width] x [0, height] in mm",
             )
         if name == "texts":
             cmd.add_argument("--contains", help="Case-insensitive literal substring")
@@ -125,7 +151,22 @@ def main(argv: list[str] | None = None) -> int:
     if any(d < 0 or n < 0 for d, n in counts) or len(dict(counts)) != len(counts):
         parser.error("Use nonnegative numbers and one count per definition")
     try:
-        result = _query(read_project(args.source), args)
+        if args.command == "revision":
+            result = {"revision": source_revision(args.source), "changes": []}
+        elif args.command == "edit":
+            result = apply_edits(args.source, args.destination, load_plan(args.plan))
+        elif args.command == "render":
+            result = render_pdf(
+                args.source,
+                args.destination,
+                group=args.group,
+                page=args.page,
+                page_ids=args.page_id,
+                strike=args.strike,
+                frame=tuple(args.frame) if args.frame else None,
+            )
+        else:
+            result = _query(read_project(args.source), args)
     except (ProjectError, OSError) as exc:
         print(f"eplan-direct: {exc}", file=sys.stderr)
         return 2

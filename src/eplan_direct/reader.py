@@ -5,7 +5,7 @@ import struct
 from pathlib import Path
 
 from .model import Connection, Endpoint, Function, Page, Project, Property, Text
-from .records import Record, be, records
+from .records import Record, be, function_head, records
 from .source import ProjectError, read_tables
 
 
@@ -76,7 +76,7 @@ def _function(row: Record) -> Function:
         row.kind,
         be(row.prefix, 266),
         _tag(parts, row.prefix),
-        *_point(row.body, b"\x5a\xed"),
+        *_point(function_head(row.body), b"\x5a\xed"),
         parts,
         _properties(row.body, b"\x6b\xea"),
     )
